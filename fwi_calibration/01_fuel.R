@@ -167,36 +167,70 @@ if (all(fs::file_exists(c(out_paths, lookup_paths)))) {
   # Reclassify each tile into the per-pixel layers, keeping each tile's grid
   layer_dir <- fs::path(FUEL_DIR, "pixel_layers")
   fs::dir_create(layer_dir)
-  # One pass per tile: read it once and write all four layers from the same lookup
+  # Each tile is split into horizontal strips of at most STRIP_PIXELS pixels, since
+  # a whole tile (up to 8e8 pixels) does not fit in memory. Strips partition the tile
+  # exactly (no overlap), so the mosaic below is unchanged. Each strip is read once
+  # and all four layers are written from the same lookup.
   pixel_layers <-
     seq_along(inputs$tiles) |>
     map(\(tile) {
-      message(str_glue("processing tile {tile} / {length(inputs$tiles)}"))
-      paths <- fs::path(
-        layer_dir,
-        str_glue("{PIXEL_COLUMNS}_tile{str_pad(tile, 2, pad = '0')}.tif")
-      )
-      if (!all(fs::file_exists(paths))) {
-        x <- read_stars(inputs$tiles[tile], proxy = FALSE)
+      tile_dim <- dim(read_stars(inputs$tiles[tile], proxy = TRUE))
+      rows_per_strip <- floor(STRIP_PIXELS / tile_dim[["x"]])
+      strip_starts <- seq(1, tile_dim[["y"]], by = rows_per_strip)
 
-        # Row of each pixel's fuelbed in the table (NA for NoData or unknown codes)
-        # This assigns the row number of the fuelbed table (fuel$fuelbeds) to each
-        # grid cell of x (in vector format) based on their join value
-        fuelbed_row <- match(x[[1]], fuel$fuelbeds$join_value)
+      map(seq_along(strip_starts), \(strip) {
+        message(str_glue(
+          "tile {tile} / {length(inputs$tiles)}, strip {strip} / {length(strip_starts)}"
+        ))
+        paths <- fs::path(
+          layer_dir,
+          str_glue(
+            "{PIXEL_COLUMNS}_tile{str_pad(tile, 2, pad = '0')}_strip{str_pad(strip, 3, pad = '0')}.tif"
+          )
+        )
+        if (!all(fs::file_exists(paths))) {
+          # RasterIO keeps the strip's true position (dimension offsets are preserved)
+          x <- read_stars(
+            inputs$tiles[tile],
+            proxy = FALSE,
+            RasterIO = list(
+              nXOff = 1,
+              nYOff = strip_starts[strip],
+              nXSize = tile_dim[["x"]],
+              nYSize = min(
+                rows_per_strip,
+                tile_dim[["y"]] - strip_starts[strip] + 1
+              )
+            )
+          )
 
-        walk2(PIXEL_COLUMNS, paths, \(column, path) {
-          message(str_glue("   column {column}"))
+          # Row of each pixel's fuelbed in the table (NA for NoData or unknown codes)
+          # This assigns the row number of the fuelbed table (fuel$fuelbeds) to each
+          # grid cell of x (in vector format) based on their join value
+          fuelbed_row <- match(x[[1]], fuel$fuelbeds$join_value)
 
-          values <- fuel$fuelbeds[[column]][fuelbed_row]
+          walk2(PIXEL_COLUMNS, paths, \(column, path) {
+            values <- fuel$fuelbeds[[column]][fuelbed_row]
 
-          st_as_stars(
-            setNames(list(array(values, dim(x[[1]]))), column),
-            dimensions = st_dimensions(x)
-          ) |>
-            write_stars(path, NA_value = NODATA, options = "COMPRESS=DEFLATE")
-        })
-      }
-      tibble(column = PIXEL_COLUMNS, tile = tile, path = paths)
+            st_as_stars(
+              setNames(list(array(values, dim(x[[1]]))), column),
+              dimensions = st_dimensions(x)
+            ) |>
+              write_stars(
+                path,
+                NA_value = NODATA,
+                type = if (column %in% c("biome_use", "lc_use")) {
+                  "Int16"
+                } else {
+                  "Float32"
+                },
+                options = "COMPRESS=DEFLATE"
+              )
+          })
+        }
+        tibble(column = PIXEL_COLUMNS, tile = tile, strip = strip, path = paths)
+      }) |>
+        list_rbind()
     }) |>
     list_rbind()
 
@@ -223,6 +257,7 @@ if (all(fs::file_exists(c(out_paths, lookup_paths)))) {
 
   # Aggregate each mosaicked layer to the FWI grid with GDAL and write it out
   pmap_chr(OUTPUTS, \(name, column, method) {
+    message(name)
     out <- fs::path(FUEL_DIR, paste0(name, ".tif"))
     st_warp(
       read_stars(vrts[[column]], proxy = TRUE),
@@ -234,7 +269,7 @@ if (all(fs::file_exists(c(out_paths, lookup_paths)))) {
     out
   })
 
-  write_csv(fuel$biome_lookup, lookup_paths[1])
-  write_csv(fuel$landcover_lookup, lookup_paths[2])
-  write_csv(fuel$fuelbeds, lookup_paths[3])
+  write.csv(fuel$biome_lookup, lookup_paths[1], row.names = F)
+  write.csv(fuel$landcover_lookup, lookup_paths[2], row.names = F)
+  write.csv(fuel$fuelbeds, lookup_paths[3], row.names = F)
 }
