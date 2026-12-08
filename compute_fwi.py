@@ -71,9 +71,11 @@ xclim indicator & parameters:
   - `overwintering=True` (carries Drought Code memory year to year).
   - `dry_start="CFS"` (spring Duff Moisture Code adjustment from pre-season dry
     days).
-  - `ffmc0=None`, `dmc0=None`, `dc0=None` (defaults; the first `SPIN_UP_YEARS`
+  - `ffmc0=None`, `dc0=None` (defaults); `dmc0=DMC_START_DEFAULT` (an explicit
+    finite seed, not xclim's `None`/NaN default -- see `DMC_START_DEFAULT`'s
+    comment for a real bug this works around). The first `SPIN_UP_YEARS`
     years of output are a spin-up period during which the moisture codes
-    stabilize -- not trimmed from the export, just flagged via a global attr).
+    stabilize -- not trimmed from the export, just flagged via a global attr.
 
 Usage:
     python compute_fwi.py --model mpi-esm1-2-hr --scenario ssp585
@@ -110,9 +112,7 @@ warnings.filterwarnings(
     "ignore", message="Import.*unavailable to set up matplotlib support"
 )
 warnings.filterwarnings("ignore", module="xclim.core.cfchecks")
-warnings.filterwarnings(
-    "ignore", message="Consolidated metadata is currently not part"
-)
+warnings.filterwarnings("ignore", message="Consolidated metadata is currently not part")
 
 import fsspec
 import numpy as np
@@ -144,6 +144,25 @@ VAR_UNITS = {
 # Number of leading years treated as a soil-moisture-code spin-up period. Not trimmed
 # from the output; recorded as a global attribute for downstream users.
 SPIN_UP_YEARS = 10
+
+# Explicit starting seed for the Duff Moisture Code, matching xclim's own internal
+# `dmc_start` default. Passed explicitly (instead of leaving `dmc0=None`, i.e. NaN)
+# to work around a real bug found in xclim's `dry_start="CFS"` pre-season DMC
+# accumulator: it seeds from whatever `dmc0` is given and only resets to a finite
+# default (`dmc_start`) on a *wet* pre-season day -- if the record's very first
+# pre-season days are completely dry, a NaN seed never resolves, and DMC's own
+# recursion (`if isnan(dmc0): return nan`) then propagates that NaN through the
+# *entire* rest of the record. This silently produces all-NaN DMC/BUI/FWI at any
+# pixel whose fire season essentially never turns off again (confirmed at several
+# near-equatorial, near-permanent-fire-season pixels, e.g. central Africa).
+# `dc0`/`ffmc0` don't share this failure mode (DC's overwintering step explicitly
+# substitutes `dc_start` for a NaN seed via `np.where(np.isnan(dc0), ...)`; FFMC
+# has no such accumulator at all), so only `dmc0` needs this explicit seed.
+# This is also the philosophically correct choice given the spin-up assumption
+# above: only a *finite* (if arbitrary) starting guess can ever "wash out" over
+# the spin-up period -- NaN is a permanent absorbing state that never resolves,
+# regardless of how many years are discarded.
+DMC_START_DEFAULT = 6.0
 
 # Fraction of *available* system memory we allow ourselves to use across all
 # concurrently-running worker processes. Kept a bit below 0.8 (rather than
@@ -218,6 +237,17 @@ def output_zarr_path(model_upper: str, scenario: str) -> str:
 # --------------------------------------------------------------------------------------
 
 
+def open_zarr_dataset(path: str, **kwargs) -> xr.Dataset:
+    """Open a Zarr store, trying consolidated metadata first (fast) and
+    falling back to unconsolidated metadata if not found."""
+    for consolidated in (True, False):
+        try:
+            return xr.open_zarr(path, consolidated=consolidated, **kwargs)
+        except Exception:
+            if not consolidated:
+                raise
+
+
 def load_inputs(
     model: str,
     scenario: str,
@@ -247,9 +277,8 @@ def load_inputs(
     for var in VARIABLES:
         path = input_zarr_path(var, model_upper, scenario)
         log("Opening %s", var)
-        ds = xr.open_zarr(
+        ds = open_zarr_dataset(
             path,
-            consolidated=True,
             decode_times=xr.coders.CFDatetimeCoder(use_cftime=True),
         )
         if "height" in ds.coords:
@@ -389,6 +418,11 @@ def _run_cffwis(ds: xr.Dataset, model: str, scenario: str) -> xr.Dataset:
     # anyway (they fall in the same extreme bin as their nearest neighbors).
     lat_safe = ds["latitude"].clip(min=-90 + 1e-6, max=90 - 1e-6)
 
+    # See `DMC_START_DEFAULT`'s comment for why this is passed explicitly
+    # (rather than leaving `dmc0=None`, i.e. NaN, like `ffmc0`/`dc0`).
+    dmc0 = xr.full_like(ds["tas"].isel(time=0), DMC_START_DEFAULT)
+    dmc0.attrs = {"units": ""}
+
     # Note: when `ds` is dask-backed, this builds a lazy graph that is never
     # computed (see `build_output_template`). When `ds` is numpy-backed, this
     # runs eagerly and immediately -- the actual numba computation (and the
@@ -404,7 +438,7 @@ def _run_cffwis(ds: xr.Dataset, model: str, scenario: str) -> xr.Dataset:
         overwintering=True,
         dry_start="CFS",
         ffmc0=None,
-        dmc0=None,
+        dmc0=dmc0,
         dc0=None,
     )
 
@@ -422,6 +456,7 @@ def _run_cffwis(ds: xr.Dataset, model: str, scenario: str) -> xr.Dataset:
             "season_method": "WF93",
             "overwintering": "True",
             "dry_start": "CFS",
+            "dmc0_start": DMC_START_DEFAULT,
             "spin_up_note": (
                 f"The first {SPIN_UP_YEARS} years of this time series are a spin-up period "
                 "during which the moisture codes (FFMC, DMC, DC) stabilize from their default "
@@ -466,13 +501,11 @@ def existing_store_sizes(output_path: str) -> dict[str, int] | None:
     reaching `consolidate_metadata()` is never consolidated, but still very
     much exists and must be detected as such.
     """
-    for consolidated in (True, False):
-        try:
-            existing = xr.open_zarr(output_path, consolidated=consolidated)
-            return dict(existing.sizes)
-        except Exception:
-            continue
-    return None
+    try:
+        existing = open_zarr_dataset(output_path)
+        return dict(existing.sizes)
+    except Exception:
+        return None
 
 
 def create_output_store(
@@ -495,7 +528,8 @@ def create_output_store(
     storage_chunks = dict(input_chunks)
     if subset_active:
         storage_chunks = {
-            dim: min(size, ds_out_template.sizes[dim]) for dim, size in storage_chunks.items()
+            dim: min(size, ds_out_template.sizes[dim])
+            for dim, size in storage_chunks.items()
         }
 
     ds_out_template = ds_out_template.chunk(storage_chunks)
@@ -554,7 +588,9 @@ def enumerate_chunks(
     lat_slices = _offsets_to_slices(ds["tas"].chunksizes["latitude"])
     lon_slices = _offsets_to_slices(ds["tas"].chunksizes["longitude"])
     chunks = [
-        ((la.start, la.stop), (lo.start, lo.stop)) for la in lat_slices for lo in lon_slices
+        ((la.start, la.stop), (lo.start, lo.stop))
+        for la in lat_slices
+        for lo in lon_slices
     ]
     logger.info(
         "Enumerated %d on-disk chunks (%d lat x %d lon; native chunk sizes "
@@ -725,9 +761,7 @@ def _measure_subtile_worker(
     even if the calibration sub-tile happens to be ocean.
     """
     ds, _ = load_inputs(model, scenario, subset=subset, quiet=True)
-    block = ds.isel(
-        latitude=slice(*lat_bounds), longitude=slice(*lon_bounds)
-    ).load()
+    block = ds.isel(latitude=slice(*lat_bounds), longitude=slice(*lon_bounds)).load()
     _run_cffwis(block, model, scenario)
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
@@ -839,7 +873,9 @@ def run(args: argparse.Namespace) -> None:
                 first_lat_sub, first_lon_sub, args.model, args.scenario, args.subset
             )
         n_workers = estimate_max_workers(
-            args.subtile_size, ds.sizes["time"], measured_bytes_per_subtile=measured_bytes
+            args.subtile_size,
+            ds.sizes["time"],
+            measured_bytes_per_subtile=measured_bytes,
         )
 
     logger.info(
