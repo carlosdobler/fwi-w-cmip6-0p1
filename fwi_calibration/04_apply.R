@@ -2,9 +2,9 @@
 # model, then reduce to the mean probability per cell per year and over all days. Run from
 # the project root. Skips if both outputs exist.
 #
-# Efficiency: the static predictors (biome, landcover, fuel) do not change over time, and
-# the model is piecewise constant in fwi between its split thresholds. So P(intense) is
-# tabulated once per static cell and fwi interval (about 180 intervals). Each day then
+# Efficiency: the static predictors (fuel_fine_mean, fuel_coarse_mean) do not change over
+# time, and the model is piecewise constant in fwi between its split thresholds. So P(intense)
+# is tabulated once per static cell and fwi interval (about 180 intervals). Each day then
 # only needs the interval its fwi falls in. No per-day predictions are stored.
 
 source(fs::path(here::here(), "fwi_calibration", "config.R"))
@@ -35,14 +35,6 @@ t0 <- Sys.time()
 fs::dir_create(APPLY_DIR)
 
 model_fit <- readRDS(fs::path(MODEL_DIR, "model_bundle.rds")) |> unbundle()
-biome_lookup <- read_csv(
-  fs::path(FUEL_DIR, "biome_lookup.csv"),
-  show_col_types = FALSE
-)
-landcover_lookup <- read_csv(
-  fs::path(FUEL_DIR, "landcover_lookup.csv"),
-  show_col_types = FALSE
-)
 
 # Distinct fwi split thresholds; the model is constant in fwi between consecutive ones
 engine <- extract_fit_engine(model_fit)
@@ -85,8 +77,15 @@ t_groups <- t_idx |>
   split(t_idx %/% chunk_shape[1]) |>
   unname()
 
-# Static predictors on the FWI grid (north-up, column 1 = 180W), as in Stage 2
-static <- c("biome", "landcover", "fuel_fine", "fuel_coarse") |>
+# Static layers on the FWI grid (north-up, column 1 = 180W), as in Stage 2
+static <- c(
+  "biome",
+  "landcover",
+  "fuel_fine",
+  "fuel_coarse",
+  "fuel_fine_mean",
+  "fuel_coarse_mean"
+) |>
   set_names() |>
   map(\(name) {
     x <- read_stars(fs::path(FUEL_DIR, paste0(name, ".tif")))
@@ -98,22 +97,21 @@ static <- c("biome", "landcover", "fuel_fine", "fuel_coarse") |>
     x[[1]]
   })
 
-# Cells with all four static predictors present, i.e. the cells the model was trained on
+# Cells the model was trained on: the same four layers 02_fire.R requires to be non-NA,
+# plus the two mean layers that the model uses
 valid <- !is.na(static$biome) &
   !is.na(static$landcover) &
   !is.na(static$fuel_fine) &
-  !is.na(static$fuel_coarse)
+  !is.na(static$fuel_coarse) &
+  !is.na(static$fuel_fine_mean) &
+  !is.na(static$fuel_coarse_mean)
 valid_cells <- which(valid, arr.ind = TRUE) |>
   as_tibble() |>
   rename(ci = row, cj = col) |>
   mutate(
     vid = row_number(),
-    biome = static$biome[cbind(ci, cj)],
-    landcover = static$landcover[cbind(ci, cj)],
-    fuel_fine = static$fuel_fine[cbind(ci, cj)],
-    fuel_coarse = static$fuel_coarse[cbind(ci, cj)],
-    biome = factor(biome, levels = biome_lookup$biome),
-    landcover = factor(landcover, levels = landcover_lookup$code),
+    fuel_fine_mean = static$fuel_fine_mean[cbind(ci, cj)],
+    fuel_coarse_mean = static$fuel_coarse_mean[cbind(ci, cj)],
     # Zarr chunk-sized spatial blocks, indexed from 0
     block_y = (cj - 1L) %/% ny_b,
     block_x = (ci - 1L) %/% nx_b

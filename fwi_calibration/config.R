@@ -42,16 +42,14 @@ MIN_LANDCOVER_ROWS <- 500L # landcover levels below this are flagged
 
 # Stage 3: model
 MODEL_DIR <- fs::path(SCRATCH_DIR, "model")
-PREDICTORS <- c("fwi", "fuel_fine", "fuel_coarse", "biome", "landcover") # model input order
-FINE_FUEL_MONOTONE <- FALSE # TRUE sets fuel_fine +1; FALSE leaves it unconstrained
+PREDICTORS <- c("fwi", "fuel_fine_mean", "fuel_coarse_mean") # model input order
+FINE_FUEL_MONOTONE <- FALSE # TRUE sets fuel_fine_mean +1; FALSE leaves it unconstrained
 # Intended effect on P(intense), in PREDICTORS order. The booster models P(not_intense),
 # so 03_train.R negates this before passing it to LightGBM.
 MONOTONE_SIGN <- c(
   fwi = 1,
-  fuel_fine = if (FINE_FUEL_MONOTONE) 1 else 0,
-  fuel_coarse = 0,
-  biome = 0,
-  landcover = 0
+  fuel_fine_mean = if (FINE_FUEL_MONOTONE) 1 else 0,
+  fuel_coarse_mean = 0
 )
 LGBM_LEARN_RATE <- 0.05
 LGBM_TREES <- 500L # fixed; no early stopping

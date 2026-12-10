@@ -138,7 +138,14 @@ if (all(fs::file_exists(FIRE_OUTPUTS))) {
 
   # Fuel layers on the FWI grid from Stage 1 (north-up, column 1 = 180W, as in the zarr)
   fuel_layers <-
-    c("biome", "landcover", "fuel_fine", "fuel_coarse") |>
+    c(
+      "biome",
+      "landcover",
+      "fuel_fine",
+      "fuel_coarse",
+      "fuel_fine_mean",
+      "fuel_coarse_mean"
+    ) |>
     set_names() |>
     map(\(name) {
       x <- read_stars(fs::path(FUEL_DIR, paste0(name, ".tif")))
@@ -155,7 +162,9 @@ if (all(fs::file_exists(FIRE_OUTPUTS))) {
       biome = fuel_layers$biome[cbind(ci, cj)],
       landcover = fuel_layers$landcover[cbind(ci, cj)],
       fuel_fine = fuel_layers$fuel_fine[cbind(ci, cj)],
-      fuel_coarse = fuel_layers$fuel_coarse[cbind(ci, cj)]
+      fuel_coarse = fuel_layers$fuel_coarse[cbind(ci, cj)],
+      fuel_fine_mean = fuel_layers$fuel_fine_mean[cbind(ci, cj)],
+      fuel_coarse_mean = fuel_layers$fuel_coarse_mean[cbind(ci, cj)]
     ) |>
     # Drop crop-masked cells and cells with no fuel data
     filter(
@@ -247,6 +256,8 @@ if (all(fs::file_exists(FIRE_OUTPUTS))) {
       landcover,
       fuel_fine,
       fuel_coarse,
+      fuel_fine_mean,
+      fuel_coarse_mean,
       fwi
     ) |>
     arrange(date, lat, lon)

@@ -13,35 +13,15 @@ fs::dir_create(MODEL_DIR)
 BUNDLE_FILE <- fs::path(MODEL_DIR, "model_bundle.rds")
 
 train <- readRDS(fs::path(FIRE_DIR, "cell_day_train.rds"))
-biome_lookup <- read_csv(
-  fs::path(FUEL_DIR, "biome_lookup.csv"),
-  show_col_types = FALSE
-)
-landcover_lookup <- read_csv(
-  fs::path(FUEL_DIR, "landcover_lookup.csv"),
-  show_col_types = FALSE
-)
-
-# Biome and landcover become factors with every lookup code as a level, so the codes
-# LightGBM sees are the same in training and prediction, including unseen levels.
-stopifnot(
-  !anyNA(train[PREDICTORS]),
-  all(train$biome %in% biome_lookup$biome),
-  all(train$landcover %in% landcover_lookup$code)
-)
-train <- train |>
-  mutate(
-    biome = factor(biome, levels = biome_lookup$biome),
-    landcover = factor(landcover, levels = landcover_lookup$code)
-  )
+stopifnot(!anyNA(train[PREDICTORS]))
 
 # The binary objective models the second factor level (not_intense), so the sign is
 # flipped to give the intended effect on P(intense). Checked against the booster below.
 monotone_booster <- as.integer(unname(-MONOTONE_SIGN[PREDICTORS]))
 
-# No dummy coding or scaling: bonsai keeps factors and passes them to LightGBM as categorical
+# No dummy coding or scaling; all predictors are numeric
 rec <- recipe(
-  response ~ fwi + fuel_fine + fuel_coarse + biome + landcover,
+  response ~ fwi + fuel_fine_mean + fuel_coarse_mean,
   data = train
 )
 
@@ -66,10 +46,6 @@ wf <- workflow() |>
   add_recipe(rec) |>
   add_model(spec)
 
-# if (fs::file_exists(BUNDLE_FILE)) {
-#   message("Model bundle already exists in ", MODEL_DIR, "; skipping training.")
-#   model_fit <- readRDS(BUNDLE_FILE) |> unbundle()
-# } else {
 set.seed(SEED)
 t0 <- Sys.time()
 model_fit <- fit(wf, data = train)
@@ -88,32 +64,22 @@ stopifnot(
   identical(as.integer(booster_dump$monotone_constraints), monotone_booster)
 )
 
-# Check: biome and landcover splits are categorical ("=="), and fwi splits are numeric ("<=")
+# Check: every split is numeric ("<="), as expected with no categorical predictors
 tree_dt <- lgb.model.dt.tree(booster) |>
   filter(!is.na(split_feature))
 tree_dt |>
   summarise(n_splits = n(), .by = c(split_feature, decision_type)) |>
   arrange(split_feature, decision_type)
 stopifnot(
-  all(
-    tree_dt$decision_type[tree_dt$split_feature %in% c("biome", "landcover")] ==
-      "=="
-  ),
-  all(
-    tree_dt$decision_type[
-      tree_dt$split_feature %in% c("fwi", "fuel_fine", "fuel_coarse")
-    ] ==
-      "<="
-  ),
-  any(tree_dt$split_feature == "biome"),
-  any(tree_dt$split_feature == "landcover")
+  all(tree_dt$decision_type == "<="),
+  all(unique(tree_dt$split_feature) %in% PREDICTORS)
 )
 
 # Check (a): P(intense) is non-decreasing in fwi for random training combinations
 set.seed(SEED)
 fwi_grid <- seq(min(train$fwi), max(train$fwi), length.out = 200)
 combos <- train |>
-  distinct(biome, landcover, fuel_fine, fuel_coarse) |>
+  distinct(fuel_fine_mean, fuel_coarse_mean) |>
   slice_sample(n = MONOTONE_CHECK_N) |>
   mutate(combo = row_number())
 mono_grid <- combos |>
@@ -131,13 +97,8 @@ stopifnot(
   all(mono_check$min_step >= -1e-12)
 )
 
-# Check (b): biome and landcover are categorical in the booster (see tree check above)
-stopifnot(
-  is.factor(train$biome),
-  is.factor(train$landcover),
-  identical(levels(train$biome), as.character(biome_lookup$biome)),
-  identical(levels(train$landcover), as.character(landcover_lookup$code))
-)
+# Check (b): predictors are numeric, so LightGBM gets no categorical features
+stopifnot(all(map_lgl(train[PREDICTORS], is.numeric)))
 
 mono_check |>
   summarise(
