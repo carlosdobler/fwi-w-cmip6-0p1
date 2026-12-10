@@ -97,7 +97,7 @@ static <- c(
     x[[1]]
   })
 
-# Cells the model was trained on: the same four layers 02_fire.R requires to be non-NA,
+# Cells the model was trained on: the same four layers s02_fire.R requires to be non-NA,
 # plus the two mean layers that the model uses
 valid <- !is.na(static$biome) &
   !is.na(static$landcover) &

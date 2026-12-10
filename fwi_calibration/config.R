@@ -45,7 +45,7 @@ MODEL_DIR <- fs::path(SCRATCH_DIR, "model")
 PREDICTORS <- c("fwi", "fuel_fine_mean", "fuel_coarse_mean") # model input order
 FINE_FUEL_MONOTONE <- FALSE # TRUE sets fuel_fine_mean +1; FALSE leaves it unconstrained
 # Intended effect on P(intense), in PREDICTORS order. The booster models P(not_intense),
-# so 03_train.R negates this before passing it to LightGBM.
+# so s03_train.R negates this before passing it to LightGBM.
 MONOTONE_SIGN <- c(
   fwi = 1,
   fuel_fine_mean = if (FINE_FUEL_MONOTONE) 1 else 0,
